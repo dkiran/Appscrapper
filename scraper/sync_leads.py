@@ -12,7 +12,10 @@ from urllib.parse import parse_qs, urlparse
 
 log = logging.getLogger("playstore.sync_leads")
 
-BATCH_SIZE = 2000  # keep under API max (5000); fewer batches → fewer transfer log rows
+# Keep under API max (5000). Default stays under typical nginx proxy_read_timeout (60s):
+# 2000-row batches often finish batch 1 then die on batch 2 with a gateway/read timeout.
+DEFAULT_BATCH_SIZE = 400
+DEFAULT_BATCH_TIMEOUT_SEC = 55
 DEFAULT_SYNC_CRON = "0 4 * * *"
 
 
@@ -205,7 +208,7 @@ def map_contact_to_lead(contact, scraped_at=None):
     }
 
 
-def _post_batch(url, api_key, batch, timeout=120):
+def _post_batch(url, api_key, batch, timeout=DEFAULT_BATCH_TIMEOUT_SEC):
     data = json.dumps({"leads": batch}).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -230,6 +233,28 @@ def _post_batch(url, api_key, batch, timeout=120):
         except json.JSONDecodeError:
             payload = {"raw": err_body}
         raise RuntimeError(f"HTTP {e.code}: {payload}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"request failed: {e.reason}") from e
+    except TimeoutError as e:
+        raise RuntimeError(f"request timed out after {timeout}s") from e
+
+
+def _batch_size(cfg):
+    raw = _env_or_cfg(cfg, "SYNC_LEADS_BATCH_SIZE", "sync_leads_batch_size", DEFAULT_BATCH_SIZE)
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        size = DEFAULT_BATCH_SIZE
+    return max(50, min(size, 5000))
+
+
+def _batch_timeout(cfg):
+    raw = _env_or_cfg(cfg, "SYNC_LEADS_TIMEOUT_SEC", "sync_leads_timeout_sec", DEFAULT_BATCH_TIMEOUT_SEC)
+    try:
+        timeout = int(raw)
+    except (TypeError, ValueError):
+        timeout = DEFAULT_BATCH_TIMEOUT_SEC
+    return max(15, min(timeout, 600))
 
 
 def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
@@ -244,6 +269,8 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         _env_or_cfg(cfg, "SYNC_BOTH_STORES_ONLY", "sync_both_stores_only", "false"),
         False,
     )
+    batch_size = _batch_size(cfg)
+    batch_timeout = _batch_timeout(cfg)
 
     if not dry_run and (not url or not api_key):
         raise RuntimeError(
@@ -275,8 +302,10 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         "campaign_enrolled": 0,
         "errors": [],
         "batches": 0,
+        "failed_batches": 0,
         "dry_run": dry_run,
         "both_stores_only": both_only,
+        "batch_size": batch_size,
         "pool": stats,
     }
 
@@ -295,10 +324,12 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         return summary
 
     log.info(
-        "sync-leads: %d contacts to push (both_stores_only=%s, dry_run=%s)",
+        "sync-leads: %d contacts to push (both_stores_only=%s, dry_run=%s, batch_size=%d, timeout=%ds)",
         len(leads),
         both_only,
         dry_run,
+        batch_size,
+        batch_timeout,
     )
 
     if dry_run:
@@ -310,9 +341,25 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         # Allow base like https://api.example.com/api/v1/admin/leads/import-scraped
         pass
 
-    for i in range(0, len(leads), BATCH_SIZE):
-        batch = leads[i : i + BATCH_SIZE]
-        status, payload = _post_batch(endpoint, api_key, batch)
+    total_batches = (len(leads) + batch_size - 1) // batch_size
+    for i in range(0, len(leads), batch_size):
+        batch = leads[i : i + batch_size]
+        batch_no = (i // batch_size) + 1
+        try:
+            status, payload = _post_batch(endpoint, api_key, batch, timeout=batch_timeout)
+        except Exception as exc:
+            summary["failed_batches"] += 1
+            summary["errors"].append({"batch": batch_no, "error": str(exc)})
+            log.error(
+                "sync-leads batch %d/%d failed (%d leads): %s "
+                "(remaining batches will still run; check nginx proxy_read_timeout if this is a timeout)",
+                batch_no,
+                total_batches,
+                len(batch),
+                exc,
+            )
+            continue
+
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             data = payload if isinstance(payload, dict) else {}
@@ -329,8 +376,9 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         emails = [row["email"] for row in batch]
         record_synced_emails(conn, emails)
         log.info(
-            "sync-leads batch %d: http=%s created=%d skipped=%d campaign_enrolled=%d errors=%d",
-            summary["batches"],
+            "sync-leads batch %d/%d: http=%s created=%d skipped=%d campaign_enrolled=%d errors=%d",
+            batch_no,
+            total_batches,
             status,
             created,
             skipped,
@@ -340,10 +388,16 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
 
     mark_sync_success(conn, summary["created"], summary["skipped"])
     log.info(
-        "sync-leads done: created=%d skipped=%d campaign_enrolled=%d batches=%d",
+        "sync-leads done: created=%d skipped=%d campaign_enrolled=%d batches_ok=%d failed_batches=%d",
         summary["created"],
         summary["skipped"],
         summary.get("campaign_enrolled", 0),
         summary["batches"],
+        summary["failed_batches"],
     )
+    if summary["failed_batches"] and summary["batches"] == 0:
+        raise RuntimeError(
+            f"sync-leads failed all {summary['failed_batches']} batches: "
+            f"{summary['errors'][:3]}"
+        )
     return summary
