@@ -158,6 +158,114 @@ def contact_sync_stats(conn, both_stores_only=False):
     }
 
 
+def _apps_count(conn, where=""):
+    return int(conn.execute(f"SELECT COUNT(*) AS n FROM apps {where}").fetchone()["n"] or 0)
+
+
+def collect_scrape_snapshot(conn, both_stores_only=False):
+    """Funnel totals for campaign-service scrape_snapshots ingest."""
+    pool = contact_sync_stats(conn, both_stores_only=both_stores_only)
+    apps_total = _apps_count(conn)
+    with_email = _apps_count(conn, "WHERE COALESCE(support_email,'') <> ''")
+    both_stores = _apps_count(conn, "WHERE both_stores = 'Yes'")
+    ios_only = _apps_count(conn, "WHERE COALESCE(url,'') = ''")
+    android_only = _apps_count(
+        conn, "WHERE COALESCE(ios_url,'') = '' AND COALESCE(url,'') <> ''"
+    )
+    return {
+        "source": "appscrapper",
+        "capturedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "appsTotal": apps_total,
+        "iosOnly": ios_only,
+        "androidOnly": android_only,
+        "bothStores": both_stores,
+        "withEmail": with_email,
+        "withoutEmail": max(0, apps_total - with_email),
+        "contactsTotal": pool["contacts_total"],
+        "contactsWithEmail": pool["contacts_with_email"],
+        "pendingLocal": pool["pending_after_local_gate"],
+        "syncedLocal": pool["locally_marked_synced"],
+        "meta": {
+            "contactsBothStores": pool["contacts_both_stores"],
+            "bothStoresOnly": bool(both_stores_only),
+        },
+    }
+
+
+def scrape_snapshot_url(import_url):
+    """Derive scrape-snapshot endpoint from import-scraped URL."""
+    endpoint = (import_url or "").rstrip("/")
+    if endpoint.endswith("/import-scraped"):
+        return endpoint[: -len("/import-scraped")] + "/scrape-snapshot"
+    if "/admin/leads" in endpoint:
+        base = endpoint.split("/admin/leads")[0] + "/admin/leads"
+        return f"{base}/scrape-snapshot"
+    return f"{endpoint}/scrape-snapshot"
+
+
+def push_scrape_snapshot(cfg, conn, *, both_stores_only=False, dry_run=False):
+    """POST scrape funnel snapshot to campaign-service (best-effort)."""
+    snapshot = collect_scrape_snapshot(conn, both_stores_only=both_stores_only)
+    if dry_run:
+        log.info("sync-leads scrape-snapshot dry-run: %s", snapshot)
+        return snapshot
+
+    url = normalize_leads_url(_env_or_cfg(cfg, "SINGLEQR_LEADS_URL", "singleqr_leads_url"))
+    api_key = _env_or_cfg(cfg, "SINGLEQR_LEADS_API_KEY", "singleqr_leads_api_key")
+    if not url or not api_key:
+        log.warning("scrape-snapshot skipped: missing SINGLEQR_LEADS_URL / API_KEY")
+        return snapshot
+
+    endpoint = scrape_snapshot_url(url)
+    timeout = min(60, _batch_timeout(cfg))
+    try:
+        status, payload = _post_json(endpoint, api_key, snapshot, timeout=timeout)
+        log.info(
+            "scrape-snapshot posted http=%s apps=%s with_email=%s pending=%s",
+            status,
+            snapshot["appsTotal"],
+            snapshot["withEmail"],
+            snapshot["pendingLocal"],
+        )
+        snapshot["pushStatus"] = status
+        snapshot["pushResponse"] = payload if isinstance(payload, dict) else {}
+    except Exception as exc:
+        log.warning("scrape-snapshot push failed (non-fatal): %s", exc)
+        snapshot["pushError"] = str(exc)
+    return snapshot
+
+
+def _post_json(url, api_key, body, timeout=DEFAULT_BATCH_TIMEOUT_SEC):
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": "Appscrapper-leads-sync/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            payload = json.loads(raw) if raw else {}
+            return resp.status, payload
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(err_body) if err_body else {}
+        except json.JSONDecodeError:
+            payload = {"raw": err_body}
+        raise RuntimeError(f"HTTP {e.code}: {payload}") from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"request failed: {e.reason}") from e
+    except TimeoutError as e:
+        raise RuntimeError(f"request timed out after {timeout}s") from e
+
+
 def select_contacts(conn, both_stores_only=True, since=None, exclude_synced=True):
     """Return contact rows ready to push. since: ISO timestamp; exclude already-synced emails."""
     ensure_sync_tables(conn)
@@ -210,34 +318,7 @@ def map_contact_to_lead(contact, scraped_at=None):
 
 
 def _post_batch(url, api_key, batch, timeout=DEFAULT_BATCH_TIMEOUT_SEC):
-    data = json.dumps({"leads": batch}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "Accept": "application/json",
-            "User-Agent": "Appscrapper-leads-sync/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8")
-            payload = json.loads(body) if body else {}
-            return resp.status, payload
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(err_body) if err_body else {}
-        except json.JSONDecodeError:
-            payload = {"raw": err_body}
-        raise RuntimeError(f"HTTP {e.code}: {payload}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"request failed: {e.reason}") from e
-    except TimeoutError as e:
-        raise RuntimeError(f"request timed out after {timeout}s") from e
+    return _post_json(url, api_key, {"leads": batch}, timeout=timeout)
 
 
 def _batch_size(cfg):
@@ -322,6 +403,9 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         )
         if not dry_run:
             mark_sync_success(conn, 0, 0)
+        summary["scrape_snapshot"] = push_scrape_snapshot(
+            cfg, conn, both_stores_only=both_only, dry_run=dry_run
+        )
         return summary
 
     log.info(
@@ -335,6 +419,9 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
 
     if dry_run:
         summary["sample"] = leads[:3]
+        summary["scrape_snapshot"] = push_scrape_snapshot(
+            cfg, conn, both_stores_only=both_only, dry_run=True
+        )
         return summary
 
     endpoint = url.rstrip("/")
@@ -388,6 +475,9 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         )
 
     mark_sync_success(conn, summary["created"], summary["skipped"])
+    summary["scrape_snapshot"] = push_scrape_snapshot(
+        cfg, conn, both_stores_only=both_only, dry_run=False
+    )
     log.info(
         "sync-leads done: created=%d skipped=%d campaign_enrolled=%d batches_ok=%d failed_batches=%d",
         summary["created"],
