@@ -40,7 +40,7 @@
   "ios_results_per_query": 200,
   "resolve_ios_only": true,
   "resolve_per_run": null,
-  "sync_cron": "0 4 * * *",
+  "sync_cron": "0 * * * *",
   "sync_both_stores_only": false,
   "sync_leads_after_scrape": true,
   "singleqr_leads_url": null,

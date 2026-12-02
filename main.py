@@ -70,7 +70,11 @@ def _pause_seconds(minutes, jitter=0.2):
 
 
 def _run_continuous(cfg):
-    """Scrape forever: request pacing is inside scrape(); pause between runs to avoid blocks."""
+    """Scrape forever: request pacing is inside scrape(); pause between runs to avoid blocks.
+
+    Also runs sync-leads on sync_cron (default hourly) so new contacts push even when a
+    scrape loop is mid-run. Sync only sends emails not yet in local leads_synced_emails.
+    """
     pause_m = cfg.get("loop_pause_minutes", 45)
     block_m = cfg.get("block_cooldown_minutes", 120)
     logging.info(
@@ -81,20 +85,41 @@ def _run_continuous(cfg):
         pause_m,
         block_m,
     )
-    while True:
-        try:
-            result = _scrape_then_maybe_sync(cfg)
-        except Exception:
-            logging.exception("scrape loop iteration failed; cooling down")
-            result = {"stopped_early": True}
-        wait_m = block_m if result.get("stopped_early") else pause_m
-        wait_s = _pause_seconds(wait_m)
-        logging.info(
-            "continuous scrape: sleeping %.0f min before next run (stopped_early=%s)",
-            wait_s / 60.0,
-            bool(result.get("stopped_early")),
+
+    sync_sched = None
+    if _sync_configured(cfg):
+        from apscheduler.schedulers.background import BackgroundScheduler
+
+        sync_cron = cfg.get("sync_cron") or "0 * * * *"
+        sync_sched = BackgroundScheduler(timezone=cfg["timezone"])
+        sync_sched.add_job(
+            lambda: _run_sync_leads(cfg, _SyncArgs()),
+            CronTrigger.from_crontab(sync_cron, timezone=cfg["timezone"]),
+            id="sync_leads",
+            max_instances=1,
+            coalesce=True,
         )
-        time.sleep(wait_s)
+        sync_sched.start()
+        logging.info("scheduled sync-leads (background): %s (%s)", sync_cron, cfg["timezone"])
+
+    try:
+        while True:
+            try:
+                result = _scrape_then_maybe_sync(cfg)
+            except Exception:
+                logging.exception("scrape loop iteration failed; cooling down")
+                result = {"stopped_early": True}
+            wait_m = block_m if result.get("stopped_early") else pause_m
+            wait_s = _pause_seconds(wait_m)
+            logging.info(
+                "continuous scrape: sleeping %.0f min before next run (stopped_early=%s)",
+                wait_s / 60.0,
+                bool(result.get("stopped_early")),
+            )
+            time.sleep(wait_s)
+    finally:
+        if sync_sched is not None:
+            sync_sched.shutdown(wait=False)
 
 
 def main():
@@ -159,9 +184,10 @@ def main():
     sched = BlockingScheduler(timezone=cfg["timezone"])
     sched.add_job(job, CronTrigger.from_crontab(cfg["schedule_cron"], timezone=cfg["timezone"]),
                   max_instances=1, coalesce=True)
-    sync_cron = cfg.get("sync_cron") or "0 4 * * *"
+    sync_cron = cfg.get("sync_cron") or "0 * * * *"
     if _sync_configured(cfg):
-        # Separate daily sync (default 04:00 UTC) so contacts land even if scrape overruns.
+        # Hourly sync so new contacts land even if a scrape overruns.
+        # Only emails not in local leads_synced_emails are POSTed (no duplicate spam).
         sched.add_job(
             lambda: _run_sync_leads(cfg, _SyncArgs()),
             CronTrigger.from_crontab(sync_cron, timezone=cfg["timezone"]),

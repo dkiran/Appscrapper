@@ -30,6 +30,8 @@ services:
       SINGLEQR_LEADS_URL: ${SINGLEQR_LEADS_URL:-}
       SINGLEQR_LEADS_API_KEY: ${SINGLEQR_LEADS_API_KEY:-}
       SYNC_BOTH_STORES_ONLY: ${SYNC_BOTH_STORES_ONLY:-false}
+      SYNC_LEADS_BATCH_SIZE: ${SYNC_LEADS_BATCH_SIZE:-100}
+      SYNC_LEADS_TIMEOUT_SEC: ${SYNC_LEADS_TIMEOUT_SEC:-120}
     volumes:
       - ./config.json:/app/config.json:ro
       - ./data:/app/data            # only used by `--export`

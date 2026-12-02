@@ -14,8 +14,9 @@ log = logging.getLogger("playstore.sync_leads")
 
 # Keep under API max (5000). Default stays under typical nginx proxy_read_timeout (60s):
 # 2000-row batches often finish batch 1 then die on batch 2 with a gateway/read timeout.
-DEFAULT_BATCH_SIZE = 400
-DEFAULT_BATCH_TIMEOUT_SEC = 55
+# Keep batches small — campaign enroll on SingleQR makes large posts time out.
+DEFAULT_BATCH_SIZE = 50
+DEFAULT_BATCH_TIMEOUT_SEC = 120
 DEFAULT_SYNC_CRON = "0 4 * * *"
 
 
