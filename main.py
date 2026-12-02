@@ -44,6 +44,29 @@ def _run_sync_leads(cfg, args):
         conn.close()
 
 
+def _run_scrape_snapshot(cfg, args):
+    """POST Appscrapper monitor totals to campaign-service without importing leads."""
+    from scraper import db
+    from scraper.run import db_target
+    from scraper.sync_leads import push_scrape_snapshot
+
+    both_only = str(
+        cfg.get("sync_both_stores_only")
+        or __import__("os").environ.get("SYNC_BOTH_STORES_ONLY")
+        or "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
+    conn = db.connect(db_target(cfg))
+    try:
+        db.refresh_contacts(conn, cfg.get("require_ios", False), cfg.get("developer_countries"))
+        snapshot = push_scrape_snapshot(
+            cfg, conn, both_stores_only=both_only, dry_run=bool(getattr(args, "dry_run", False))
+        )
+        logging.info("scrape-snapshot summary: %s", snapshot)
+        return snapshot
+    finally:
+        conn.close()
+
+
 def _scrape_then_maybe_sync(cfg):
     result = scrape(cfg, PlayFetcher())
     if cfg.get("sync_leads_after_scrape"):
@@ -132,8 +155,10 @@ def main():
     ap.add_argument("--list-categories", action="store_true", help="print all category ids and exit")
     ap.add_argument("--sync-leads", action="store_true",
                     help="push new contacts to SingleQR leads API, then exit")
+    ap.add_argument("--scrape-snapshot", action="store_true",
+                    help="POST Appscrapper monitor totals to campaign-service Lead lifecycle, then exit")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --sync-leads: map and count only, do not POST")
+                    help="with --sync-leads / --scrape-snapshot: map and count only, do not POST")
     ap.add_argument("--resync-all", action="store_true",
                     help="with --sync-leads: ignore local synced-email gate and push all contacts with email "
                          "(SingleQR still skips duplicates)")
@@ -151,6 +176,9 @@ def main():
         return
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config(args.config)
+    if args.scrape_snapshot:
+        _run_scrape_snapshot(cfg, args)
+        return
     if args.sync_leads:
         _run_sync_leads(cfg, args)
         return
