@@ -12,11 +12,10 @@ from urllib.parse import parse_qs, urlparse
 
 log = logging.getLogger("playstore.sync_leads")
 
-# Keep under API max (5000). Default stays under typical nginx proxy_read_timeout (60s):
-# 2000-row batches often finish batch 1 then die on batch 2 with a gateway/read timeout.
-# Keep batches small — campaign enroll on SingleQR makes large posts time out.
-DEFAULT_BATCH_SIZE = 50
-DEFAULT_BATCH_TIMEOUT_SEC = 120
+# Keep under API max (5000). Campaign enroll + MX checks make ~50-row batches exceed
+# nginx/proxy timeouts; keep batches small and timeouts generous.
+DEFAULT_BATCH_SIZE = 20
+DEFAULT_BATCH_TIMEOUT_SEC = 180
 DEFAULT_SYNC_CRON = "0 4 * * *"
 
 
@@ -327,7 +326,7 @@ def _batch_size(cfg):
         size = int(raw)
     except (TypeError, ValueError):
         size = DEFAULT_BATCH_SIZE
-    return max(50, min(size, 5000))
+    return max(5, min(size, 5000))
 
 
 def _batch_timeout(cfg):
@@ -391,6 +390,11 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         "pool": stats,
     }
 
+    # Snapshot first so Lead lifecycle has scrape totals even if import batches time out.
+    summary["scrape_snapshot"] = push_scrape_snapshot(
+        cfg, conn, both_stores_only=both_only, dry_run=dry_run
+    )
+
     if not leads:
         log.info(
             "sync-leads: nothing to push (candidates=0, both_stores_only=%s, "
@@ -403,9 +407,6 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         )
         if not dry_run:
             mark_sync_success(conn, 0, 0)
-        summary["scrape_snapshot"] = push_scrape_snapshot(
-            cfg, conn, both_stores_only=both_only, dry_run=dry_run
-        )
         return summary
 
     log.info(
@@ -419,9 +420,6 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
 
     if dry_run:
         summary["sample"] = leads[:3]
-        summary["scrape_snapshot"] = push_scrape_snapshot(
-            cfg, conn, both_stores_only=both_only, dry_run=True
-        )
         return summary
 
     endpoint = url.rstrip("/")
@@ -475,6 +473,7 @@ def sync_leads(cfg, conn, *, dry_run=False, since=None, resync_all=False):
         )
 
     mark_sync_success(conn, summary["created"], summary["skipped"])
+    # Refresh snapshot after sync so pending_local / synced_local match post-transfer state.
     summary["scrape_snapshot"] = push_scrape_snapshot(
         cfg, conn, both_stores_only=both_only, dry_run=False
     )
