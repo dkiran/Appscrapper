@@ -31,7 +31,7 @@
   "refresh_after_days": null,
   "ios_recheck_per_run": null,
   "max_runtime_minutes": null,
-  "search_repeat_days": 30,
+  "search_repeat_days": null,
   "max_consecutive_failures": 10,
   "export_csv": false,
   "run_on_start": true,

@@ -75,7 +75,8 @@ def resolve_countries(value, *, for_app_store=False):
 
 
 def due_searches(conn, countries, terms, repeat_days):
-    """Searches never finished first (term by term, each across all countries), then finished ones older than repeat_days, oldest first."""
+    """Unfinished searches first. Finished searches are only re-queued when repeat_days is set.
+    With repeat_days null/0, finished (term, country) pairs are never scraped again — only new work."""
     state = db.searches_state(conn)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=repeat_days)).isoformat() if repeat_days else None
     todo = []
@@ -105,8 +106,14 @@ def scrape(cfg, fetcher, sleep=time.sleep):
     known = db.known_packages(conn, cfg.get("refresh_after_days"))
     cap = cfg.get("max_new_apps_per_run") or float("inf")
     deadline = time.monotonic() + 60 * cfg["max_runtime_minutes"] if cfg.get("max_runtime_minutes") else None
-    stats = {"saved": 0, "resolved": 0}
+    stats = {"saved": 0, "resolved": 0, "skipped_known": 0, "search_hits": 0}
     failed = streak = 0
+    log.info(
+        "dedupe: %d known packages (refresh_after_days=%s); search_repeat_days=%s",
+        len(known),
+        cfg.get("refresh_after_days"),
+        cfg.get("search_repeat_days"),
+    )
     limit = cfg.get("max_consecutive_failures") or float("inf")
     raw_sleep = sleep
 
@@ -173,12 +180,21 @@ def scrape(cfg, fetcher, sleep=time.sleep):
         db.export_contacts(conn, cfg.get("contacts_path", "data/contacts.csv"))
     log.info("contacts table: %d unique companies/emails", contacts)
     log.info(
-        "run done: saved=%d resolved=%d failed=%d total_apps=%d stopped_early=%s",
-        stats["saved"], stats["resolved"], failed, total, stopped_early,
+        "run done: saved=%d skipped_known=%d search_hits=%d resolved=%d failed=%d "
+        "total_apps=%d stopped_early=%s",
+        stats["saved"],
+        stats.get("skipped_known", 0),
+        stats.get("search_hits", 0),
+        stats["resolved"],
+        failed,
+        total,
+        stopped_early,
     )
     conn.close()
     return {
         "saved": stats["saved"],
+        "skipped_known": stats.get("skipped_known", 0),
+        "search_hits": stats.get("search_hits", 0),
         "failed": failed,
         "total": total,
         "stopped_early": stopped_early,
@@ -203,14 +219,21 @@ def _run_searches(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, o
             fail()
             sleep(cfg["delay_seconds"])
             continue
+        stats["search_hits"] = stats.get("search_hits", 0) + len(hits)
         log.info("  %d results", len(hits))
         sleep(cfg["delay_seconds"])  # pace the searches too, even when every result is already stored
         search_failed = False
         ok()
         complete = True
+        new_in_search = 0
+        skipped_in_search = 0
         for h in hits:
             pkg = h.get("appId")
-            if not pkg or pkg in known:
+            if not pkg:
+                continue
+            if pkg in known:
+                skipped_in_search += 1
+                stats["skipped_known"] = stats.get("skipped_known", 0) + 1
                 continue
             if budget <= 0:
                 complete = False
@@ -224,6 +247,7 @@ def _run_searches(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, o
                 db.upsert(conn, row)
                 known.add(pkg)
                 stats["saved"] += 1
+                new_in_search += 1
                 budget -= 1
                 ok()
                 log.info("  saved %s (%s) email=%s dev_email=%s ios=%s", pkg, d.get("title"),
@@ -234,6 +258,12 @@ def _run_searches(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, o
                 search_failed = True
                 fail()
             sleep(cfg["delay_seconds"])
+        if skipped_in_search:
+            log.info(
+                "  skipped %d already-stored packages (%d new saved this search)",
+                skipped_in_search,
+                new_in_search,
+            )
         if complete and not search_failed:
             db.mark_search_done(conn, term, country)
         if cfg.get("export_csv"):
@@ -332,11 +362,18 @@ def _run_ios_first(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, 
             continue
         ok()
         sleep(cfg.get("ios_delay_seconds", 3))
+        stats["search_hits"] = stats.get("search_hits", 0) + len(results)
         log.info("  %d apps", len(results))
         complete, bad = True, False
+        new_in_search = 0
+        skipped_in_search = 0
         for r in results:
             bundle = r.get("bundleId")
-            if not bundle or bundle in known or clean_url(r.get("trackViewUrl")) in known_ios:
+            if not bundle:
+                continue
+            if bundle in known or clean_url(r.get("trackViewUrl")) in known_ios:
+                skipped_in_search += 1
+                stats["skipped_known"] = stats.get("skipped_known", 0) + 1
                 continue
             if cap - stats["saved"] <= 0:
                 complete = False
@@ -355,6 +392,7 @@ def _run_ios_first(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, 
                 known.add(bundle)
                 known_ios.add(row["ios_url"])
                 stats["saved"] += 1
+                new_in_search += 1
                 ok()
                 log.info("  %s %s (%s)", "BOTH" if d else "iOS-only", bundle, r.get("trackName"))
             except Exception as e:
@@ -362,6 +400,12 @@ def _run_ios_first(cfg, fetcher, conn, todo, known, cap, deadline, sleep, fail, 
                 bad = True
                 fail()
             sleep(cfg["delay_seconds"])
+        if skipped_in_search:
+            log.info(
+                "  skipped %d already-stored apps (%d new saved this search)",
+                skipped_in_search,
+                new_in_search,
+            )
         if complete and not bad:
             db.mark_search_done(conn, key, country)
         if cfg.get("export_csv"):
