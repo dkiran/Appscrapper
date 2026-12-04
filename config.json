@@ -13,16 +13,7 @@
   "results_per_query": 30,
   "max_new_apps_per_run": null,
   "delay_seconds": 5,
-  "categories": [
-    "BUSINESS",
-    "FINANCE",
-    "SHOPPING",
-    "FOOD_AND_DRINK",
-    "TRAVEL_AND_LOCAL",
-    "LIFESTYLE",
-    "EDUCATION",
-    "HEALTH_AND_FITNESS"
-  ],
+  "categories": "APPS",
   "developer_countries": [],
   "check_ios": true,
   "require_ios": false,
