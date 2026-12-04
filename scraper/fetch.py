@@ -52,7 +52,13 @@ def parse_page(dom, package, url):
 
 class PlayFetcher:
     def search(self, term, country, lang, n):
-        return gp_search(term, lang=lang, country=country, n_hits=n)
+        # Google Play HTML changes often break google-play-scraper's parser
+        # (TypeError: 'NoneType' object is not subscriptable). Re-raise as TypeError
+        # so callers mark resolve-unreadable / search_failed without treating it as a block.
+        try:
+            return gp_search(term, lang=lang, country=country, n_hits=n) or []
+        except (TypeError, IndexError, KeyError, AttributeError) as e:
+            raise TypeError(f"play_search_unreadable: {e}") from e
 
     def details(self, package, country, lang):
         url = Formats.Detail.build(app_id=package, lang=lang, country=country)

@@ -275,7 +275,11 @@ def _resolve_ios_only(cfg, fetcher, conn, known, sleep, fail, ok, stats):
     if the website matches, or the name and developer both match closely. Result is recorded either way."""
     # null/0 = resolve all pending ios-only apps this run (dedupe via known packages)
     limit = cfg.get("resolve_per_run") or None
-    rows = db.pending_resolve(conn, limit)
+    rows = db.pending_resolve(
+        conn,
+        limit,
+        unreadable_retry_days=cfg.get("resolve_unreadable_retry_days"),
+    )
     if rows:
         log.info("resolving %d App Store-only apps by name ...", len(rows))
     for r in rows:

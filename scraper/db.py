@@ -186,19 +186,39 @@ def set_ios(conn, package, url, match):
     conn.commit()
 
 
-def pending_resolve(conn, limit=None):
+def pending_resolve(conn, limit=None, unreadable_retry_days=None):
     """App Store apps with no same-ID Android app, those with a website first (best for confirming a match).
-    limit=None = no cap."""
-    sql = ("SELECT package, app, company, website, ios_url, crawl_region FROM apps "
-           "WHERE ios_match = 'ios-only' ORDER BY CASE WHEN COALESCE(website,'') <> '' THEN 0 ELSE 1 END, "
-           "fetched_at")
+    limit=None = no cap.
+    When unreadable_retry_days is set, also re-queue resolve-unreadable rows whose match was
+    stamped at least that many days ago (Play HTML parse failures are often transient)."""
+    params = []
+    if unreadable_retry_days:
+        cutoff = datetime.now(timezone.utc).timestamp() - float(unreadable_retry_days) * 86400
+        cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        where = (
+            "(ios_match = 'ios-only' OR "
+            "(ios_match = 'resolve-unreadable' AND COALESCE(fetched_at, '') <= ?))"
+        )
+        params.append(cutoff_iso)
+    else:
+        where = "ios_match = 'ios-only'"
+    sql = (
+        "SELECT package, app, company, website, ios_url, crawl_region FROM apps "
+        f"WHERE {where} ORDER BY CASE WHEN ios_match = 'ios-only' THEN 0 ELSE 1 END, "
+        "CASE WHEN COALESCE(website,'') <> '' THEN 0 ELSE 1 END, fetched_at"
+    )
     if limit:
-        return conn.execute(sql + " LIMIT ?", (int(limit),)).fetchall()
-    return conn.execute(sql).fetchall()
+        return conn.execute(sql + " LIMIT ?", tuple(params) + (int(limit),)).fetchall()
+    return conn.execute(sql, tuple(params)).fetchall()
 
 
 def set_match(conn, package, match):
-    conn.execute("UPDATE apps SET ios_match=? WHERE package=?", (match, package))
+    # Stamp fetched_at so resolve-unreadable can be retried after N days.
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn.execute(
+        "UPDATE apps SET ios_match=?, fetched_at=? WHERE package=?",
+        (match, now, package),
+    )
     conn.commit()
 
 
