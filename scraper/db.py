@@ -13,12 +13,21 @@ CONTACT_COLUMNS = ["Email", "Developer email", "Company", "Website", "Country", 
 APP_COLUMNS = {"app": "TEXT", "company": "TEXT", "website": "TEXT", "category": "TEXT", "url": "TEXT",
                "support_email": "TEXT", "developer_email": "TEXT", "developer_address": "TEXT",
                "country": "TEXT", "crawl_region": "TEXT", "fetched_at": "TEXT",
-               "ios_url": "TEXT", "ios_match": "TEXT", "both_stores": "TEXT"}
+               "ios_url": "TEXT", "ios_match": "TEXT", "both_stores": "TEXT",
+               "rating": "TEXT", "rating_count": "TEXT", "icon_url": "TEXT", "last_updated": "TEXT"}
+CONTACT_EXTRA_COLUMNS = {
+    "category": "TEXT",
+    "rating": "TEXT",
+    "rating_count": "TEXT",
+    "icon_url": "TEXT",
+    "last_updated": "TEXT",
+}
 SCHEMA = [
     "CREATE TABLE IF NOT EXISTS apps (package TEXT PRIMARY KEY, " + ", ".join(f"{k} {v}" for k, v in APP_COLUMNS.items()) + ")",
     "CREATE TABLE IF NOT EXISTS searches (term TEXT, country TEXT, done_at TEXT, attempts INTEGER DEFAULT 0, PRIMARY KEY (term, country))",
     "CREATE TABLE IF NOT EXISTS contacts (email TEXT, developer_email TEXT, company TEXT, website TEXT, country TEXT, "
-    "apps TEXT, app_count INTEGER, play_url TEXT, ios_url TEXT, both_stores TEXT)",
+    "apps TEXT, app_count INTEGER, play_url TEXT, ios_url TEXT, both_stores TEXT, "
+    "category TEXT, rating TEXT, rating_count TEXT, icon_url TEXT, last_updated TEXT)",
     "CREATE INDEX IF NOT EXISTS apps_both_idx ON apps (both_stores)",
 ]
 
@@ -98,8 +107,23 @@ def _ensure_schema(conn):
     for col, typ in APP_COLUMNS.items():
         if col not in cols:
             conn.execute(f"ALTER TABLE apps ADD COLUMN {col} {typ}")
+    contact_cols = conn.columns("contacts")
+    for col, typ in CONTACT_EXTRA_COLUMNS.items():
+        if col not in contact_cols:
+            conn.execute(f"ALTER TABLE contacts ADD COLUMN {col} {typ}")
     if "attempts" not in conn.columns("searches"):
         conn.execute("ALTER TABLE searches ADD COLUMN attempts INTEGER DEFAULT 0")
+    # Resumable enrichment backfill cursor (singleton row id=1).
+    if not conn.columns("apps_enrichment_state"):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS apps_enrichment_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), last_package TEXT, updated_at TEXT, "
+            "filled_today INTEGER DEFAULT 0, day_key TEXT, total_filled INTEGER DEFAULT 0)"
+        )
+        conn.execute(
+            "INSERT INTO apps_enrichment_state (id, last_package, updated_at, filled_today, day_key, total_filled) "
+            "VALUES (1, NULL, NULL, 0, NULL, 0)"
+        )
     if conn.execute("SELECT 1 FROM apps WHERE both_stores IS NULL LIMIT 1").fetchone():
         conn.execute("UPDATE apps SET both_stores = CASE WHEN COALESCE(url,'') <> '' AND COALESCE(ios_url,'') <> '' "
                      "THEN 'Yes' ELSE 'No' END WHERE both_stores IS NULL")
@@ -245,10 +269,29 @@ def refresh_contacts(conn, require_ios=False, countries=None):
         both = [x for x in rows if x["both_stores"] == "Yes"]
         r = both[0] if both else rows[0]  # prefer an app that is on both stores as the sample
         ios = next((x["ios_url"] for x in rows if x["ios_url"]), "")
-        conn.execute("INSERT INTO contacts VALUES (?,?,?,?,?,?,?,?,?,?)",
-                     (r["support_email"], r["developer_email"], r["company"], r["website"], r["country"],
-                      "; ".join(x["app"] for x in rows[:10]), len(rows), r["url"] or "", ios,
-                      "Yes" if both else "No"))
+        conn.execute(
+            "INSERT INTO contacts ("
+            "email, developer_email, company, website, country, apps, app_count, "
+            "play_url, ios_url, both_stores, category, rating, rating_count, icon_url, last_updated"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                r["support_email"],
+                r["developer_email"],
+                r["company"],
+                r["website"],
+                r["country"],
+                "; ".join(x["app"] for x in rows[:10]),
+                len(rows),
+                r["url"] or "",
+                ios,
+                "Yes" if both else "No",
+                r["category"] or "",
+                r["rating"] if r["rating"] is not None else "",
+                r["rating_count"] if r["rating_count"] is not None else "",
+                r["icon_url"] or "",
+                r["last_updated"] or "",
+            ),
+        )
     conn.commit()
     return len(groups)
 
