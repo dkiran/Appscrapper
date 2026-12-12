@@ -118,6 +118,35 @@ A read-only page showing totals (total apps, iOS apps, Android apps, both stores
 - Server: `docker compose up -d --build` also starts it on the server's port 8080 (localhost only). View it from your laptop with `ssh -L 8080:localhost:8080 user@server` then http://localhost:8080. Set `DASHBOARD_PASSWORD` in `.env` to require a password (any username). If you expose it publicly, put it behind HTTPS (e.g. Caddy or nginx) because the password is sent as HTTP Basic auth.
 - "Saved per day" uses the date each record was last saved (UTC), so a record updated later (for example resolved to its Android app) moves to the newer day.
 
+## Apps API (paginated scrape dump)
+Authenticated JSON API over the same dashboard process (reads Postgres when `DATABASE_URL` is set):
+
+```http
+GET /api/apps?limit=100&offset=0
+GET /api/apps?with_email=1&limit=500
+GET /api/apps?both_stores=1&q=fitness
+Authorization: Bearer <SCRAPER_API_KEY or DASHBOARD_PASSWORD>
+```
+
+| Param | Default | Notes |
+|---|---|---|
+| `limit` | 100 | Max 500 per request |
+| `offset` | 0 | Page with `pagination.nextOffset` |
+| `with_email` | off | Only rows with non-empty `support_email` |
+| `both_stores` | off | Only `both_stores = Yes` |
+| `q` | — | Search package / app / company / email / website |
+
+Example (SSH tunnel to EC2 dashboard):
+
+```bash
+ssh -L 8080:localhost:8080 ec2-user@YOUR_HOST
+curl -sS -H "Authorization: Bearer $DASHBOARD_PASSWORD" \
+  'http://127.0.0.1:8080/api/apps?with_email=1&limit=500&offset=0' | jq '.pagination'
+```
+
+Response shape: `{ "apps": [ … ], "pagination": { "total", "limit", "offset", "returned", "hasMore", "nextOffset" }, "filters": { … } }`.
+Walk pages until `hasMore` is false (~166 requests for 82k apps at `limit=500`).
+
 ## AWS free tier / small instance (t3.micro, 1 GB RAM)
 Postgres is tuned small in `docker-compose.yml` and container logs are capped at 3 x 10 MB. Add 2 GB of swap, keep the disk at 30 GB or less, set the instance's CPU credit option to **Standard** (not Unlimited, which can bill extra), do not use EBS snapshots (they are not free beyond a small allowance; use `pg_dump` and copy it off instead), and set an AWS Budget alert so any charge is noticed.
 
