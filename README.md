@@ -136,16 +136,24 @@ Authorization: Bearer <SCRAPER_API_KEY or DASHBOARD_PASSWORD>
 | `both_stores` | off | Only `both_stores = Yes` |
 | `q` | — | Search package / app / company / email / website |
 
-Example (SSH tunnel to EC2 dashboard):
+Production base URL: **`https://leads.singleqr.in`** (Caddy/HTTPS in front of the dashboard).
 
 ```bash
-ssh -L 8080:localhost:8080 ec2-user@YOUR_HOST
-curl -sS -H "Authorization: Bearer $DASHBOARD_PASSWORD" \
-  'http://127.0.0.1:8080/api/apps?with_email=1&limit=500&offset=0' | jq '.pagination'
+export SCRAPER_TOKEN='…'   # DASHBOARD_PASSWORD or SCRAPER_API_KEY from EC2 .env
+
+curl -sS -H "Authorization: Bearer $SCRAPER_TOKEN" \
+  'https://leads.singleqr.in/api/apps?with_email=1&limit=500&offset=0' | jq '.pagination'
+
+curl -sS -H "Authorization: Bearer $SCRAPER_TOKEN" \
+  'https://leads.singleqr.in/api/apps?both_stores=1&limit=500&offset=0' | jq '.pagination'
 ```
+
+Also works with HTTP Basic (`-u "anyuser:$SCRAPER_TOKEN"`).
 
 Response shape: `{ "apps": [ … ], "pagination": { "total", "limit", "offset", "returned", "hasMore", "nextOffset" }, "filters": { … } }`.
 Walk pages until `hasMore` is false (~166 requests for 82k apps at `limit=500`).
+
+**Deploy note:** pull `feature/outreach-phase2` (or later) on EC2 and restart the dashboard container so `/api/apps` is live.
 
 ## AWS free tier / small instance (t3.micro, 1 GB RAM)
 Postgres is tuned small in `docker-compose.yml` and container logs are capped at 3 x 10 MB. Add 2 GB of swap, keep the disk at 30 GB or less, set the instance's CPU credit option to **Standard** (not Unlimited, which can bill extra), do not use EBS snapshots (they are not free beyond a small allowance; use `pg_dump` and copy it off instead), and set an AWS Budget alert so any charge is noticed.
