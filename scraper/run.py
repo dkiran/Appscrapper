@@ -21,9 +21,20 @@ def _is_http_400(exc):
     return "400" in msg and ("bad request" in msg or "http error" in msg)
 
 
+def _as_text(value):
+    if value is None or value == "":
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    return str(value).strip()
+
+
 def to_row(package, d, region):
     address = (d.get("developerAddress") or "").replace("\n", ", ")
     support = (d.get("developerEmail") or "").strip()
+    updated = d.get("updated")
+    if hasattr(updated, "isoformat"):
+        updated = updated.isoformat()
     return {
         "package": package,
         "app": d.get("title") or "",
@@ -37,6 +48,10 @@ def to_row(package, d, region):
         "country": country_from_address(address),
         "crawl_region": region,
         "fetched_at": db.now(),
+        "rating": _as_text(d.get("score")),
+        "rating_count": _as_text(d.get("ratings")),
+        "icon_url": _as_text(d.get("icon")),
+        "last_updated": _as_text(updated),
     }
 
 

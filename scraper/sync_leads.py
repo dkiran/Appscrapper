@@ -270,7 +270,8 @@ def select_contacts(conn, both_stores_only=True, since=None, exclude_synced=True
     ensure_sync_tables(conn)
     sql = (
         "SELECT email, developer_email, company, website, country, apps, app_count, "
-        "play_url, ios_url, both_stores FROM contacts WHERE COALESCE(email, '') <> ''"
+        "play_url, ios_url, both_stores, category, rating, rating_count, icon_url, last_updated "
+        "FROM contacts WHERE COALESCE(email, '') <> ''"
     )
     params = []
     if both_stores_only:
@@ -293,12 +294,26 @@ def select_contacts(conn, both_stores_only=True, since=None, exclude_synced=True
     return out
 
 
+def _optional_text(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def map_contact_to_lead(contact, scraped_at=None):
     play_url = (contact.get("play_url") or "").strip() or None
     ios_url = (contact.get("ios_url") or "").strip() or None
     company = (contact.get("company") or "").strip() or None
     apps = contact.get("apps") or ""
     package_id = package_from_play_url(play_url)
+    rating_count_raw = contact.get("rating_count")
+    rating_count = None
+    if rating_count_raw not in (None, ""):
+        try:
+            rating_count = int(float(str(rating_count_raw).replace(",", "")))
+        except (TypeError, ValueError):
+            rating_count = None
     return {
         "email": contact["email"],
         "developerEmail": (contact.get("developer_email") or "").split(",")[0].strip().lower() or None,
@@ -306,6 +321,12 @@ def map_contact_to_lead(contact, scraped_at=None):
         "developer": company,
         "website": (contact.get("website") or "").strip() or None,
         "country": (contact.get("country") or "").strip() or None,
+        "category": _optional_text(contact.get("category")),
+        "rating": _optional_text(contact.get("rating")),
+        "ratingCount": rating_count,
+        "iconUrl": _optional_text(contact.get("icon_url")),
+        "lastUpdated": _optional_text(contact.get("last_updated")),
+        "bothStores": _optional_text(contact.get("both_stores")),
         "playStoreUrl": play_url,
         "androidApp": play_url,
         "iosApp": ios_url,

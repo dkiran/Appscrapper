@@ -67,6 +67,27 @@ def _run_scrape_snapshot(cfg, args):
         conn.close()
 
 
+def _run_backfill_enrichment(cfg, args):
+    """Fill missing rating/icon/last_updated on apps (rate-limited, non-blocking)."""
+    from scraper import db
+    from scraper.backfill_enrichment import backfill_enrichment
+    from scraper.run import db_target
+
+    conn = db.connect(db_target(cfg))
+    try:
+        summary = backfill_enrichment(
+            cfg,
+            conn,
+            PlayFetcher(),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            limit=getattr(args, "limit", None),
+        )
+        logging.info("backfill-enrichment summary: %s", summary)
+        return summary
+    finally:
+        conn.close()
+
+
 def _scrape_then_maybe_sync(cfg):
     result = scrape(cfg, PlayFetcher())
     if cfg.get("sync_leads_after_scrape"):
@@ -157,8 +178,12 @@ def main():
                     help="push new contacts to SingleQR leads API, then exit")
     ap.add_argument("--scrape-snapshot", action="store_true",
                     help="POST Appscrapper monitor totals to campaign-service Lead lifecycle, then exit")
+    ap.add_argument("--backfill-enrichment", action="store_true",
+                    help="fill missing rating/rating_count/icon_url/last_updated on apps, then exit")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --sync-leads / --scrape-snapshot: map and count only, do not POST")
+                    help="with --sync-leads / --scrape-snapshot / --backfill-enrichment: map and count only")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="with --backfill-enrichment: max apps to enrich this run")
     ap.add_argument("--resync-all", action="store_true",
                     help="with --sync-leads: ignore local synced-email gate and push all contacts with email "
                          "(SingleQR still skips duplicates)")
@@ -178,6 +203,9 @@ def main():
     cfg = load_config(args.config)
     if args.scrape_snapshot:
         _run_scrape_snapshot(cfg, args)
+        return
+    if args.backfill_enrichment:
+        _run_backfill_enrichment(cfg, args)
         return
     if args.sync_leads:
         _run_sync_leads(cfg, args)
